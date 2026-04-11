@@ -39,6 +39,7 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
     targets, so its optimization behavior is closer to baseline FCOS3D:
     - loss_offset on horizontal projected-center offset
     - loss_depth on depth
+    - loss_proj_v on the vertical projected center induced by depth + known y
     - loss_rotsin on local yaw
     - loss_size fixed to zero because dimensions are known
     """
@@ -46,9 +47,11 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
     def __init__(self,
                  geov2_base_dims: Sequence[float],
                  geov2_base_y: float,
+                 proj_v_loss_weight: float = 0.2,
                  **kwargs) -> None:
         self.geov2_base_dims = tuple(float(v) for v in geov2_base_dims)
         self.geov2_base_y = float(geov2_base_y)
+        self.proj_v_loss_weight = float(proj_v_loss_weight)
         super().__init__(**kwargs)
 
     def _init_layers(self):
@@ -67,18 +70,22 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
     @staticmethod
     def _build_flatten_points_and_img_ids(
             all_level_points: List[Tensor],
-            num_imgs: int) -> Tuple[Tensor, Tensor]:
+            num_imgs: int,
+            strides: Sequence[int]) -> Tuple[Tensor, Tensor, Tensor]:
         flatten_points = []
         flatten_img_ids = []
-        for points in all_level_points:
+        flatten_strides = []
+        for points, stride in zip(all_level_points, strides):
             flatten_points.append(
                 points.unsqueeze(0).expand(num_imgs, -1, -1).reshape(-1, 2))
             flatten_img_ids.append(
                 torch.arange(
                     num_imgs, device=points.device).unsqueeze(1).expand(
                         num_imgs, points.size(0)).reshape(-1))
-        return torch.cat(flatten_points, dim=0), torch.cat(flatten_img_ids,
-                                                           dim=0)
+            flatten_strides.append(
+                points.new_full((num_imgs * points.size(0),), float(stride)))
+        return torch.cat(flatten_points, dim=0), \
+            torch.cat(flatten_img_ids, dim=0), torch.cat(flatten_strides, dim=0)
 
     def _get_batch_meta_priors(self, batch_img_metas: List[dict], *,
                                device: torch.device,
@@ -147,8 +154,9 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
             all_level_points, batch_gt_instances_3d, batch_gt_instacnes)
 
         num_imgs = cls_scores[0].size(0)
-        flatten_points, flatten_img_ids = self._build_flatten_points_and_img_ids(
-            all_level_points, num_imgs)
+        flatten_points, flatten_img_ids, flatten_strides = \
+            self._build_flatten_points_and_img_ids(
+                all_level_points, num_imgs, self.strides)
 
         flatten_cls_scores = [
             cls_score.permute(0, 2, 3, 1).reshape(-1, self.cls_out_channels)
@@ -213,6 +221,14 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
             target_depth = pos_bbox_targets_3d[:, 1:2]
             pred_local_yaw = pos_bbox_preds[:, 2:3]
             target_local_yaw = pos_bbox_targets_3d[:, 6:7]
+            pos_points = flatten_points[pos_inds]
+            pos_img_ids = flatten_img_ids[pos_inds]
+            pos_strides = flatten_strides[pos_inds].unsqueeze(-1)
+            pos_cam2img, _, pos_known_y = self._get_batch_meta_priors(
+                batch_img_metas, device=pred_depth.device, dtype=pred_depth.dtype)
+            pos_cam2img = pos_cam2img[pos_img_ids]
+            pos_known_y = pos_known_y[pos_img_ids]
+            target_gravity_y = pos_bbox_targets_3d[:, 5:6]
 
             if self.diff_rad_by_sin:
                 pred_rotsin = torch.sin(pred_local_yaw) * torch.cos(
@@ -233,6 +249,21 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
                 target_depth,
                 weight=bbox_weights[:, 1:2],
                 avg_factor=equal_weights.sum())
+            pred_v = self._project_v(
+                pos_known_y, pred_depth.squeeze(-1).clamp_min(1e-4), pos_cam2img)
+            target_v = self._project_v(
+                target_gravity_y.squeeze(-1),
+                target_depth.squeeze(-1).clamp_min(1e-4), pos_cam2img)
+            pred_delta_y = pos_points[:, 1:2] - pred_v.unsqueeze(-1)
+            target_delta_y = pos_points[:, 1:2] - target_v.unsqueeze(-1)
+            if self.norm_on_bbox:
+                pred_delta_y = pred_delta_y / pos_strides
+                target_delta_y = target_delta_y / pos_strides
+            loss_proj_v = self.loss_bbox(
+                pred_delta_y,
+                target_delta_y,
+                weight=equal_weights[:, None],
+                avg_factor=equal_weights.sum()) * self.proj_v_loss_weight
             loss_size = pred_offset_u.new_zeros(())
             loss_rotsin = self.loss_bbox(
                 pred_rotsin,
@@ -252,6 +283,7 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
         else:
             loss_offset = pos_bbox_preds[:, :1].sum()
             loss_depth = pos_bbox_preds[:, :1].sum()
+            loss_proj_v = pos_bbox_preds[:, :1].sum()
             loss_size = pos_bbox_preds[:, :1].sum() * 0
             loss_rotsin = pos_bbox_preds[:, :1].sum()
             loss_centerness = pos_centerness.sum()
@@ -263,6 +295,7 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
             loss_cls=loss_cls,
             loss_offset=loss_offset,
             loss_depth=loss_depth,
+            loss_proj_v=loss_proj_v,
             loss_size=loss_size,
             loss_rotsin=loss_rotsin,
             loss_centerness=loss_centerness)
@@ -530,8 +563,7 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
             (max_regress_distance >= regress_ranges[..., 0])
             & (max_regress_distance <= regress_ranges[..., 1]))
 
-        center_deltas_sq = delta_xs.squeeze(-1).pow(2) + delta_ys.squeeze(-1).pow(2)
-        dists = torch.sqrt(center_deltas_sq)
+        dists = delta_xs.squeeze(-1).abs()
         dists[inside_gt_bbox_mask == 0] = INF
         dists[inside_regress_range == 0] = INF
         min_dist, min_dist_inds = dists.min(dim=1)
@@ -544,10 +576,7 @@ class FCOSMono3DGeoV2Head(FCOSMono3DHead):
         bbox_targets = bbox_targets[range(num_points), min_dist_inds]
         bbox_targets_3d = bbox_targets_3d[range(num_points), min_dist_inds]
         selected_delta_x = delta_xs.squeeze(-1)[range(num_points), min_dist_inds]
-        selected_delta_y = delta_ys.squeeze(-1)[range(num_points), min_dist_inds]
-        relative_dists = torch.sqrt(
-            selected_delta_x.pow(2) + selected_delta_y.pow(2)) / (1.414 *
-                                                                   stride[:, 0])
+        relative_dists = selected_delta_x.abs() / stride[:, 0]
         centerness_targets = torch.exp(-self.centerness_alpha * relative_dists)
 
         return labels, bbox_targets, labels_3d, bbox_targets_3d, \

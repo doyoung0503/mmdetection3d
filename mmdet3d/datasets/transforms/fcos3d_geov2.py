@@ -15,8 +15,10 @@ class LoadFCOS3DGeoV2Meta(BaseTransform):
 
     The current dataset is effectively one-object-per-image, so the transform
     lifts per-instance known dimensions and gravity-center height into image
-    metadata that the reduced-DoF FCOS3D head can consume at train and test
-    time. When annotations are unavailable, it falls back to dataset priors.
+    metadata that the reduced-DoF FCOS3D head can consume. Training may read
+    geometry from GT annotations, but evaluation never back-fills it from
+    ``eval_ann_info`` to avoid GT leakage at val/test time. When annotations
+    are unavailable, it falls back to dataset priors.
     """
 
     def __init__(self, base_dims: Sequence[float],
@@ -66,16 +68,17 @@ class LoadFCOS3DGeoV2Meta(BaseTransform):
 
     def transform(self, results: dict) -> dict:
         meta = None
+        if 'geov2_dims' in results and 'geov2_y' in results:
+            dims = np.asarray(results['geov2_dims'], dtype=np.float32)
+            gravity_y = float(results['geov2_y'])
+            meta = dims, gravity_y
+
         if 'gt_bboxes_3d' in results:
             meta = self._extract_single_object_meta(results['gt_bboxes_3d'])
 
         if meta is None and 'ann_info' in results:
             meta = self._extract_single_object_meta(
                 results['ann_info'].get('gt_bboxes_3d'))
-
-        if meta is None and 'eval_ann_info' in results:
-            meta = self._extract_single_object_meta(
-                results['eval_ann_info'].get('gt_bboxes_3d'))
 
         if meta is None:
             dims = self.base_dims.copy()

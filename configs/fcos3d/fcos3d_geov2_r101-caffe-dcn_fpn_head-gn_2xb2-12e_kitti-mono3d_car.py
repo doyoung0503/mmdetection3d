@@ -57,6 +57,7 @@ model = dict(
         ),
         geov2_base_dims=base_dims,
         geov2_base_y=base_gravity_center_y,
+        proj_v_loss_weight=0.2,
         bbox_coder=dict(
             type='FCOS3DGeoV2BBoxCoder',
             base_depths=base_depths,
